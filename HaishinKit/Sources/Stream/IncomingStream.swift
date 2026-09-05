@@ -28,6 +28,7 @@ package final actor IncomingStream {
 
     /// Appends a sample buffer for playback.
     public func append(_ buffer: CMSampleBuffer) {
+        if firstAppendAt == 0 { firstAppendAt = ProcessInfo.processInfo.systemUptime }
         switch buffer.formatDescription?.mediaType {
         case .audio:
             audioCodec.append(buffer)
@@ -35,27 +36,41 @@ package final actor IncomingStream {
             videoCodec.append(buffer)
         default:
             // No format description, so the buffer matches neither case and
-            // cannot be routed. A few of these at startup are normal: an
-            // H.264 format description needs both SPS and PPS, so the first
-            // access units before the parameter sets arrive legitimately have
-            // none. Only a continuing stream of them means something is
-            // actually wrong — that is how audio on a mis-parsed PID
-            // disappears without a trace.
+            // cannot be routed. This is normal at startup: an H.264 format
+            // description needs SPS+PPS, which ride with the first keyframe,
+            // so coded frames that arrive before it — common when the session
+            // joins mid-GOP — legitimately have none and are dropped until
+            // the keyframe lands. That can easily be dozens of frames at
+            // 30fps, so a plain count is the wrong signal.
+            //
+            // The failure worth reporting is drops that DON'T stop: a track
+            // being genuinely discarded (e.g. a mis-parsed PID) keeps
+            // producing unroutable buffers indefinitely. So only warn once
+            // the drops are still happening past a grace window from the
+            // first buffer — by then any real keyframe has long arrived.
             droppedUnclassified += 1
-            if droppedUnclassified == Self.droppedStartupAllowance
-                || droppedUnclassified % 200 == 0 {
+            let elapsed = ProcessInfo.processInfo.systemUptime - firstAppendAt
+            guard elapsed > Self.droppedGraceSeconds else { return }
+            if !loggedUnclassifiedDrops || droppedUnclassified % 200 == 0 {
+                loggedUnclassifiedDrops = true
                 HKDiagnostics.log(
                     "Error",
-                    "dropped \(droppedUnclassified) sample buffer(s) with no usable "
-                    + "format description — more than the startup allowance, so "
-                    + "a track is likely being discarded")
+                    "still dropping sample buffers with no usable format "
+                    + "description \(String(format: "%.0f", elapsed))s in "
+                    + "(\(droppedUnclassified) total) — a track is being discarded")
             }
         }
     }
 
-    /// Dropped buffers tolerated before reporting. Covers the access units
-    /// that precede the first SPS/PPS without crying wolf.
-    private static let droppedStartupAllowance = 10
+    /// systemUptime of the first appended buffer, used to distinguish
+    /// startup drops (which stop by the first keyframe) from a track that
+    /// is genuinely undecodable (drops that never stop).
+    private var firstAppendAt: Double = 0
+    private var loggedUnclassifiedDrops = false
+    /// How long unroutable buffers are tolerated before it's treated as a
+    /// real problem rather than a mid-GOP startup join. Generous enough to
+    /// cover a slow keyframe interval.
+    private static let droppedGraceSeconds: Double = 5
     private var droppedUnclassified = 0
 
     /// Appends an audio buffer for playback.
