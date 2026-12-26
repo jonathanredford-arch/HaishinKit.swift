@@ -25,7 +25,7 @@ final class DisplayLink: NSObject, @unchecked Sendable {
             guard preferredFramesPerSecond != oldValue else {
                 return
             }
-            frameInterval = 1.0 / Double(preferredFramesPerSecond)
+            frameInterval = preferredFramesPerSecond > 0 ? 1.0 / Double(preferredFramesPerSecond) : 0
         }
     }
     private(set) var duration = 0.0

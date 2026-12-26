@@ -38,73 +38,137 @@ enum VideoEffectItem: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct PublishView: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @EnvironmentObject var preference: PreferenceViewModel
+    @Binding var sceneOpenRequest: SceneOpenRequest?
+
+    init(sceneOpenRequest: Binding<SceneOpenRequest?> = .constant(nil)) {
+        _sceneOpenRequest = sceneOpenRequest
+    }
+    @EnvironmentObject private var preference: PreferenceViewModel
     @StateObject private var model = PublishViewModel()
 
+    private var locked: Bool { model.isBusy || model.isChangingDynamicRange || model.readyState != .closed }
+
     var body: some View {
-        ZStack {
-            VStack {
-                MTHKViewRepresentable(previewSource: model)
+        HSplitView {
+            VStack(alignment: .leading, spacing: 16) {
+                StudioEditingPreview(source: model, preview: model.preview, editor: model.sceneEditor)
+                .frame(minHeight: 160)
+                .background(.black)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.5)))
+                HStack {
+                    PreviewControls(controller: model.preview)
+                    Spacer()
+                    SceneCanvasCaption(editor: model.sceneEditor, frameRate: model.mixerFPS.rawValue)
+                        .monospacedDigit()
+                }.font(.callout).foregroundStyle(.secondary)
+                Text(String(localized: "Tinted area is outside the video canvas.")).font(.caption).foregroundStyle(.secondary)
+                PublishMetricsPanel(model: model)
+                SceneEditorView(model: model.sceneEditor)
             }
-            VStack(alignment: .trailing) {
-                Picker("FPS", selection: $model.currentFPS) {
-                    ForEach(FPS.allCases) {
-                        Text($0.rawValue).tag($0)
+            .padding(24)
+            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        StudioSection(title: String(localized: "Destination"), subtitle: String(localized: "Where your broadcast goes")) {
+                            ConnectionFields().disabled(locked)
+                        }
+                        SceneObjectInspector(model: model.sceneEditor)
+                        ScreenSourceControls(source: model.screenCapture).disabled(model.captureIsStarting)
+                        if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+                            Button(String(localized: "Request camera access")) { model.requestCameraAccess(preference) }
+                                .disabled(model.captureIsStarting || locked)
+                        }
+                        MixerSettingsView(model: model, editor: model.sceneEditor).disabled(model.isBusy || model.isChangingDynamicRange || model.captureIsStarting)
+                        StudioSection(title: String(localized: "Capture"), subtitle: String(localized: "Input frame rate and effects")) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(String(localized: "Frame rate")).font(.callout.weight(.medium))
+                                Picker(String(localized: "Frame rate"), selection: $model.currentFPS) {
+                                    ForEach(FPS.allCases) { Text("\($0.rawValue) fps").tag($0) }
+                                }.pickerStyle(.segmented).labelsHidden()
+                            }
+                            Picker(String(localized: "Effect"), selection: $model.visualEffectItem) {
+                                Text(String(localized: "Original")).tag(VideoEffectItem.none)
+                                Text(String(localized: "Monochrome")).tag(VideoEffectItem.monochrome)
+                            }
+                        }
+                        StudioSection(title: String(localized: "Encoder"), subtitle: String(localized: "Settings for the next broadcast")) {
+                            Picker(String(localized: "Resolution"), selection: $model.outputResolution) {
+                                ForEach(OutputResolution.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Picker(String(localized: "Video codec"), selection: $model.outputCodec) {
+                                ForEach(OutputVideoCodec.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            if model.outputCodec.softwareCodec != .system {
+                                Text(String(localized: "AOM/VPX publishing uses 8-bit SDR over Enhanced RTMP. SRT and WebRTC do not support these formats in this sample. Changes apply to the next connection.", table: "CodecSupport")).font(.caption).foregroundStyle(.secondary)
+                                Text(preference.bitRateMode == .constant
+                                    ? String(localized: "Software encoding uses constant bitrate. VideoToolbox low-latency rate control is off.", table: "CodecSupport")
+                                    : String(localized: "Software encoding uses average bitrate (Variable is treated as Average). VideoToolbox low-latency rate control is off.", table: "CodecSupport"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if model.outputCodec == .hevcMain10 {
+                                Text(String(localized: "10-bit HLG over Enhanced RTMP requires a compatible server and player."))
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            Stepper(String(localized: "Video: \(model.videoBitRate / 1000) kbps"), value: $model.videoBitRate, in: 100_000...20_000_000, step: 100_000)
+                            Stepper(String(localized: "Audio: \(model.audioBitRate / 1000) kbps"), value: $model.audioBitRate, in: 32_000...320_000, step: 16_000)
+                            Toggle(String(localized: "Hardware encoding"), isOn: Binding(get: { model.outputCodec.softwareCodec == .system && model.useHardwareEncoder }, set: { model.useHardwareEncoder = $0 })).disabled(model.outputCodec.softwareCodec != .system)
+                        }.disabled(locked)
+                        VQMetrixPanel(publisher: model)
+                        if let issue = model.captureIssue {
+                            Label(issue, systemImage: "exclamationmark.triangle")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.padding(20)
+                }
+                Divider()
+                VStack(spacing: 12) {
+                    if let issue = model.encodingConfigurationIssue {
+                        Label(issue, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
-                }
-                .onChange(of: model.currentFPS) { tag in
-                    model.setFrameRate(tag.frameRate)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 150)
-                .padding()
-                Spacer()
+                    Button {
+                        if model.readyState == .open { model.stopPublishing() }
+                        else { model.startPublishing(preference) }
+                    } label: {
+                        HStack {
+                            if model.isBusy { ProgressView().controlSize(.small) }
+                            Label(model.readyState == .open ? String(localized: "Stop publishing") : String(localized: "Go live"),
+                                  systemImage: model.readyState == .open ? "stop.fill" : "dot.radiowaves.left.and.right")
+                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.readyState == .open ? .red : .accentColor)
+                    .disabled(model.isBusy || model.isChangingDynamicRange || model.readyState == .connecting || model.readyState == .closing || (model.readyState == .closed && model.encodingConfigurationIssue != nil))
+                    Text(String(localized: "Go live sends the preview. Microphone input follows Settings → Capture."))
+                        .font(.callout).foregroundStyle(.secondary)
+                }.padding(20)
+            }
+            .frame(minWidth: 280, idealWidth: 310, maxWidth: 360)
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .navigationTitle(String(localized: "Publish") + " · " + SessionStatus(state: model.readyState, busy: model.isBusy, publishing: true).title)
+        .onAppear { model.startRunning(preference) }
+        .onDisappear { model.stopRunning() }
+        .task(id: sceneOpenRequest?.id) {
+            if let request = sceneOpenRequest {
+                await model.openSceneFileWhenReady(request.url)
+                if !Task.isCancelled, sceneOpenRequest?.id == request.id { sceneOpenRequest = nil }
             }
         }
-        .onAppear {
-            model.startRunning(preference)
-        }
-        .onDisappear {
-            model.stopRunning()
-        }
-        .navigationTitle("Publish")
-        .toolbar {
-            switch model.readyState {
-            case .connecting:
-                ToolbarItem(placement: .primaryAction) {
-                }
-            case .open:
-                ToolbarItem(placement: .primaryAction) {
-                    Button(action: {
-                        model.stopPublishing()
-                    }) {
-                        Image(systemName: "stop.circle")
-                    }
-                }
-            case .closed:
-                ToolbarItem(placement: .primaryAction) {
-                    Button(action: {
-                        model.startPublishing(preference)
-                    }) {
-                        Image(systemName: "record.circle")
-                    }
-                }
-            case .closing:
-                ToolbarItem(placement: .primaryAction) {
-                }
-            }
-        }
-        .alert(isPresented: $model.isShowError) {
-            Alert(
-                title: Text("Error"),
-                message: Text(model.error?.localizedDescription ?? ""),
-                dismissButton: .default(Text("OK"))
-            )
+        .onChange(of: model.mixerFPS) { _, value in model.setMixerFrameRate(value.frameRate) }
+        .onChange(of: model.currentFPS) { _, value in model.setFrameRate(value.frameRate) }
+        .onChange(of: model.visualEffectItem) { _, value in model.setVisualEffet(value) }
+        .alert(String(localized: "Couldn't publish"), isPresented: $model.isShowError) {
+            Button(String(localized: "OK"), role: .cancel) { }
+        } message: {
+            Text(model.error?.localizedDescription ?? String(localized: "The connection was interrupted. Check your destination and try again."))
         }
     }
 }
 
 #Preview {
-    PublishView()
+    PublishView().environmentObject(PreferenceViewModel())
 }

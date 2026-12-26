@@ -10,6 +10,8 @@ protocol ScreenObjectContainerConvertible: AnyObject {
 
 /// An object represents a collection of screen objects.
 public class ScreenObjectContainer: ScreenObject, ScreenObjectContainerConvertible {
+    override public class var type: String { "container" }
+
     /// The error domain codes.
     public enum Error: Swift.Error {
         /// An error the screen object registry throws when the app registers a screen object twice by the same instance.
@@ -19,6 +21,11 @@ public class ScreenObjectContainer: ScreenObject, ScreenObjectContainerConvertib
     /// The total of child counts.
     public var childCounts: Int {
         children.count
+    }
+
+    override var shouldInvalidateLayout: Bool {
+        get { super.shouldInvalidateLayout || children.contains { $0.shouldInvalidateLayout } }
+        set { super.shouldInvalidateLayout = newValue }
     }
 
     internal private(set) var children: [ScreenObject] = .init()
@@ -63,9 +70,11 @@ public class ScreenObjectContainer: ScreenObject, ScreenObjectContainerConvertib
     }
 
     override func layout(_ renderer: some ScreenRenderer) {
+        let previousBounds = bounds
         bounds = makeBounds(size)
+        let invalidateChildren = super.shouldInvalidateLayout || bounds != previousBounds
         children.forEach { child in
-            if child.shouldInvalidateLayout || shouldInvalidateLayout {
+            if child.shouldInvalidateLayout || invalidateChildren {
                 child.layout(renderer)
             }
         }

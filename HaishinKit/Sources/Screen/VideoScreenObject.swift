@@ -7,7 +7,7 @@ public final class VideoScreenObject: ScreenObject, ChromaKeyProcessable {
         static let track = "track"
     }
 
-    public static let type: String = "video"
+    override public class var type: String { "video" }
     static let capacity: Int = 3
 
     public var chromaKeyColor: CGColor?
@@ -39,12 +39,13 @@ public final class VideoScreenObject: ScreenObject, ChromaKeyProcessable {
 
     override public var elements: [String: String] {
         get {
-            return [
-                Keys.track: track.description
-            ]
+            var values = [Keys.track: track.description]
+            if videoGravity != .resizeAspect { values["videoGravity"] = videoGravity.snapshotValue }
+            return values
         }
         set {
             track = UInt8(newValue[Keys.track]?.description ?? "0") ?? 0
+            videoGravity = .init(snapshotValue: newValue["videoGravity"] ?? videoGravity.snapshotValue)
         }
     }
 
@@ -67,9 +68,7 @@ public final class VideoScreenObject: ScreenObject, ChromaKeyProcessable {
         } catch {
             logger.error(error)
         }
-        Task {
-            horizontalAlignment = .center
-        }
+        horizontalAlignment = .center
     }
 
     /// Registers a video effect.

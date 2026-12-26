@@ -123,11 +123,9 @@ public actor StreamRecorder {
         }
     }
     private var writerInputs: [AVMediaType: AVAssetWriterInput] = [:]
-    private var audioPresentationTime: CMTime = .zero
-    private var videoPresentationTime: CMTime = .zero
+    private var audioPresentationTime: CMTime = .invalid
+    private var videoPresentationTime: CMTime = .invalid
     private var dimensions: CMVideoDimensions = .init(width: 0, height: 0)
-    nonisolated(unsafe) private var inputContinuation: AsyncStream<CMSampleBuffer>.Continuation?
-    private var inputConsumerTask: Task<Void, Never>?
 
     /// Creates a new recorder.
     public init() {
@@ -190,10 +188,9 @@ public actor StreamRecorder {
         if let movieFragmentInterval {
             writer?.movieFragmentInterval = CMTime(seconds: movieFragmentInterval, preferredTimescale: 1)
         }
-        videoPresentationTime = .zero
-        audioPresentationTime = .zero
+        videoPresentationTime = .invalid
+        audioPresentationTime = .invalid
         self.settings = settings
-        startInputConsumer()
 
         isRecording = true
     }
@@ -218,7 +215,6 @@ public actor StreamRecorder {
             throw Error.invalidState
         }
         defer {
-            stopInputConsumer()
             isRecording = false
             continuation = nil
             self.writer = nil
@@ -258,24 +254,7 @@ public actor StreamRecorder {
         return url.pathExtension.isEmpty ? url.appendingPathComponent(UUID().uuidString).appendingPathExtension(Self.defaultPathExtension) : url
     }
 
-    private func startInputConsumer() {
-        let (stream, continuation) = AsyncStream.makeStream(of: CMSampleBuffer.self)
-        inputContinuation = continuation
-        inputConsumerTask = Task {
-            for await sampleBuffer in stream {
-                append(sampleBuffer)
-            }
-        }
-    }
-
-    private func stopInputConsumer() {
-        inputContinuation?.finish()
-        inputContinuation = nil
-        inputConsumerTask?.cancel()
-        inputConsumerTask = nil
-    }
-
-    private func append(_ sampleBuffer: CMSampleBuffer) {
+    func append(_ sampleBuffer: CMSampleBuffer) {
         guard isRecording else {
             return
         }
@@ -296,14 +275,21 @@ public actor StreamRecorder {
         }
 
         if input.isReadyForMoreMediaData {
+            // Tasks delivering samples can arrive out of order. Only advance after a successful append.
             switch mediaType {
             case .audio:
+                guard !audioPresentationTime.isValid || audioPresentationTime < sampleBuffer.presentationTimeStamp else {
+                    return
+                }
                 if input.append(sampleBuffer) {
                     audioPresentationTime = sampleBuffer.presentationTimeStamp
                 } else {
                     continuation?.yield(Error.failedToAppend(error: writer.error))
                 }
             case .video:
+                guard !videoPresentationTime.isValid || videoPresentationTime < sampleBuffer.presentationTimeStamp else {
+                    return
+                }
                 if input.append(sampleBuffer) {
                     videoPresentationTime = sampleBuffer.presentationTimeStamp
                 } else {
@@ -373,27 +359,31 @@ public actor StreamRecorder {
 extension StreamRecorder: StreamOutput {
     // MARK: HKStreamOutput
     nonisolated public func stream(_ stream: some StreamConvertible, didOutput video: CMSampleBuffer) {
-        inputContinuation?.yield(video)
+        Task { await append(video) }
     }
 
     nonisolated public func stream(_ stream: some StreamConvertible, didOutput audio: AVAudioBuffer, when: AVAudioTime) {
         guard let sampleBuffer = (audio as? AVAudioPCMBuffer)?.makeSampleBuffer(when) else {
             return
         }
-        inputContinuation?.yield(sampleBuffer)
+        Task { await append(sampleBuffer) }
     }
 }
 
 extension StreamRecorder: MediaMixerOutput {
     // MARK: MediaMixerOutput
     nonisolated public func mixer(_ mixer: MediaMixer, didOutput sampleBuffer: CMSampleBuffer) {
-        inputContinuation?.yield(sampleBuffer)
+        Task {
+            await append(sampleBuffer)
+        }
     }
 
     nonisolated public func mixer(_ mixer: MediaMixer, didOutput buffer: AVAudioPCMBuffer, when: AVAudioTime) {
         guard let sampleBuffer = buffer.makeSampleBuffer(when) else {
             return
         }
-        inputContinuation?.yield(sampleBuffer)
+        Task {
+            await append(sampleBuffer)
+        }
     }
 }

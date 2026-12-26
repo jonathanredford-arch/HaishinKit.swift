@@ -1,54 +1,83 @@
 import SwiftUI
 
+struct SceneOpenRequest: Equatable {
+    let id = UUID()
+    let url: URL
+}
+
 struct ContentView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case playback
-        case publish
-        case preference
+        case playback = "Playback"
+        case publish = "Publish"
+        case settings = "Settings"
+        case debug = "Debug"
+        case codecs = "Device codecs"
+        case licenses = "Licenses"
 
-        var id: String { rawValue }
+        var id: Self { self }
+        var icon: String {
+            switch self {
+            case .playback: return "play.rectangle"
+            case .publish: return "dot.radiowaves.left.and.right"
+            case .settings: return "slider.horizontal.3"
+            case .debug: return "ladybug"
+            case .codecs: return "cpu"
+            case .licenses: return "doc.text"
+            }
+        }
     }
 
-    @State private var selection: Tab = .playback
+    @Binding var appearance: String
+
+    @State private var selection: Tab? = .playback
+    @State private var sceneOpenRequest: SceneOpenRequest?
 
     var body: some View {
         NavigationSplitView {
-            List(Tab.allCases, selection: $selection) { tab in
-                Label(tabTitle(tab), systemImage: tabIcon(tab)).onTapGesture {
-                    selection = tab
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 12) {
+                    Image(systemName: "waveform.path")
+                        .font(.title2).foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("HaishinKit").font(.headline)
+                        Text(String(localized: "Development console")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(20)
+                List(selection: $selection) {
+                    Section(String(localized: "Workspace")) {
+                        ForEach([Tab.playback, .publish]) { tab in
+                            Label(LocalizedStringKey(tab.rawValue), systemImage: tab.icon).tag(tab)
+                        }
+                    }
+                    Section(String(localized: "Configuration")) {
+                        Label(LocalizedStringKey(Tab.settings.rawValue), systemImage: Tab.settings.icon).tag(Tab.settings)
+                        Label(LocalizedStringKey(Tab.debug.rawValue), systemImage: Tab.debug.icon).tag(Tab.debug)
+                        Label(String(localized: "Device codecs", table: "CodecSupport"), systemImage: Tab.codecs.icon).tag(Tab.codecs)
+                        Label(LocalizedStringKey(Tab.licenses.rawValue), systemImage: Tab.licenses.icon).tag(Tab.licenses)
+                    }
                 }
+                .listStyle(.sidebar)
             }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 250)
         } detail: {
-            switch selection {
-            case .playback:
-                PlaybackView()
-            case .publish:
-                PublishView()
-            case .preference:
-                PreferenceView()
+            switch selection ?? .playback {
+            case .playback: PlaybackView()
+            case .publish: PublishView(sceneOpenRequest: $sceneOpenRequest)
+            case .settings: MacSettingsView()
+            case .debug: DebugView(appearance: $appearance)
+            case .codecs:
+                CodecSupportView(showsDismissButton: false)
+                    .navigationTitle(String(localized: "Device codecs", table: "CodecSupport"))
+            case .licenses: LicensesView()
             }
         }
-    }
-
-    private func tabTitle(_ tab: Tab) -> String {
-        switch tab {
-        case .playback:
-            return "Playback"
-        case .publish:
-            return "Publish"
-        case .preference:
-            return "Preference"
-        }
-    }
-
-    private func tabIcon(_ tab: Tab) -> String {
-        switch tab {
-        case .playback:
-            return "play.circle"
-        case .publish:
-            return "record.circle"
-        case .preference:
-            return "info.circle"
+        .frame(minWidth: 900, minHeight: 620)
+        .tint(.accentColor)
+        .onOpenURL { url in
+            guard url.isFileURL, ["scene", "json"].contains(url.pathExtension.lowercased()) else { return }
+            sceneOpenRequest = SceneOpenRequest(url: url)
+            selection = .publish
         }
     }
 }

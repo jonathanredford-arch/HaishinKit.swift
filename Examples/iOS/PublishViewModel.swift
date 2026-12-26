@@ -68,7 +68,7 @@ final class PublishViewModel: ObservableObject {
             }
         }
     }
-    private(set) var mixer = MediaMixer()
+    @Published private(set) var mixer = MediaMixer()
     private var tasks: [Task<Void, Swift.Error>] = []
     private var session: (any StreamSession)?
     private var recorder: StreamRecorder?
@@ -103,6 +103,13 @@ final class PublishViewModel: ObservableObject {
             guard let session else {
                 return
             }
+            do {
+                try await preference.prepareSoftwareVideoForPublishing(session.stream, dynamicRange: mixer.dynamicRangeMode)
+            } catch {
+                self.error = error
+                return
+            }
+
             stats.removeAll()
 
             let recorder = StreamRecorder()
@@ -334,7 +341,7 @@ final class PublishViewModel: ObservableObject {
             videoMixerSettings.mode = .offscreen
             await mixer.setVideoMixerSettings(videoMixerSettings)
 
-            await configureScreen(isGPURendererEnabled: true)
+            await configureScreen()
 
             let backCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
             let frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
@@ -365,6 +372,7 @@ final class PublishViewModel: ObservableObject {
                 } else {
                     try await mixer.setDynamicRangeMode(.sdr)
                 }
+                (mtView as? MTHKView)?.setDynamicRangeMode(await mixer.dynamicRangeMode)
             } catch {
                 logger.info(error)
             }
@@ -396,9 +404,23 @@ final class PublishViewModel: ObservableObject {
     }
 
     @ScreenActor
-    private func configureScreen(isGPURendererEnabled: Bool) async {
-        await mixer.screen.size = .init(width: 720, height: 1280)
-        await mixer.screen.backgroundColor = UIColor.black.cgColor
+    private func configureScreen() async {
+        let screen = await mixer.screen
+        screen.size = .init(width: 720, height: 1280)
+        screen.backgroundColor = UIColor.black.cgColor
+        let id = "example-overlay-text"
+        if screen.findById(id) == nil {
+            let text = TextScreenObject(id: id)
+            text.string = "Hello World!"
+            text.horizontalAlignment = .center
+            text.layoutMargin.top = 160
+            try? screen.addChild(text)
+        }
+        do {
+            try await SampleLottie.installCat(on: mixer)
+        } catch {
+            logger.warn(error)
+        }
     }
 
     private func startVolumeMonitoring() {
@@ -620,6 +642,7 @@ extension PublishViewModel: MTHKViewRepresentable.PreviewSource {
         Task { @MainActor in
             self.mtView = view
             if isMixerReady {
+                view.setDynamicRangeMode(await mixer.dynamicRangeMode)
                 await mixer.addOutput(view)
             }
         }
@@ -633,9 +656,9 @@ extension PublishViewModel: PiPHKViewRepresentable.PreviewSource {
             if isMixerReady {
                 await mixer.addOutput(view)
             }
-            if pictureInPictureController == nil {
-                pictureInPictureController = AVPictureInPictureController(contentSource: .init(sampleBufferDisplayLayer: view.layer, playbackDelegate: PlaybackDelegate()))
-            }
+            pictureInPictureController = AVPictureInPictureController(
+                contentSource: .init(sampleBufferDisplayLayer: view.layer, playbackDelegate: PlaybackDelegate())
+            )
         }
     }
 }

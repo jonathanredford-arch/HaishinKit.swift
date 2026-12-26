@@ -26,6 +26,10 @@ final actor MediaLink {
     private var presentationTimeStampOrigin: CMTime = .invalid
     private lazy var displayLink = DisplayLinkChoreographer()
     private weak var audioPlayer: AudioPlayerNode?
+    private var bufferTime: TimeInterval = 0
+    private var arrivals: [ObjectIdentifier: DispatchTime] = [:]
+    /// Delay before the first frame is shown, which fills the jitter buffer.
+    private let headStart: TimeInterval
     private var enqueueCount = 0
     private var renderCount = 0
     private var lastDiagTime: TimeInterval = 0
@@ -34,7 +38,8 @@ final actor MediaLink {
     /// recovery gets reported once instead of the episode trailing off.
     private var wasUnhealthy = false
 
-    init() {
+    init(headStart: TimeInterval = 0.3) {
+        self.headStart = headStart
         do {
             storage = try .init(capacity: Self.capacity, handlers: .outputPTSSortedSampleBuffers)
         } catch {
@@ -48,7 +53,7 @@ final actor MediaLink {
         }
         if presentationTimeStampOrigin == .invalid {
             presentationTimeStampOrigin = sampleBuffer.presentationTimeStamp
-            duration = -0.3 // jitter buffer head start (slightly larger for PLL stability)
+            duration = -headStart
         }
         enqueueCount += 1
         // Positive confirmation that decoded video is reaching the renderer.
@@ -64,9 +69,14 @@ final actor MediaLink {
         }
         do {
             try storage?.enqueue(sampleBuffer)
+            if bufferTime > 0 { arrivals[ObjectIdentifier(sampleBuffer)] = .now() }
         } catch {
             HKDiagnostics.log("Video", "enqueue overflow, queued: \(enqueueCount)")
         }
+    }
+
+    func setBufferTime(_ seconds: TimeInterval) {
+        bufferTime = seconds
     }
 
     func setAudioPlayer(_ audioPlayer: AudioPlayerNode?) {
@@ -89,6 +99,68 @@ final actor MediaLink {
         }
         return duration
     }
+
+    // One display tick, kept separate from the platform display-link driver.
+    func advanceFrame(_ elapsed: TimeInterval) {
+        guard isRunning, let storage else { return }
+        let currentTime = getCurrentTime(elapsed)
+        var frameCount = 0
+        while !storage.isEmpty {
+            guard let first = storage.head else {
+                break
+            }
+            if bufferTime > 0, let arrival = arrivals[ObjectIdentifier(first)],
+               Double(DispatchTime.now().uptimeNanoseconds - arrival.uptimeNanoseconds) / 1_000_000_000 < bufferTime { break }
+            if first.presentationTimeStamp.seconds - presentationTimeStampOrigin.seconds <= currentTime {
+                continutation?.yield(first)
+                frameCount += 1
+                renderCount += 1
+                _ = storage.dequeue()
+                arrivals[ObjectIdentifier(first)] = nil
+            } else {
+                break
+            }
+        }
+        // Jitter-buffer diagnostics.
+        //
+        // Report only when the buffer is actually in trouble, not
+        // every 2 seconds regardless. This used to emit a line per 2 s
+        // for the life of the session, which in a monitoring tool's
+        // log crowded out the connection and decode events an operator
+        // is looking for — and it was the only thing visible in
+        // release builds, where everything else was #if DEBUG.
+        //
+        // "In trouble" means the buffer sits below the critical
+        // threshold (about to underrun, aggressive correction) or the
+        // rate correction has saturated, i.e. the PLL can no longer
+        // keep up with clock drift. Recovery is reported once so the
+        // log shows the episode closing rather than trailing off.
+        if currentTime - lastDiagTime >= 2.0 {
+            let bl = enqueueCount - renderCount
+            let g = bl < Self.criticalBufferThreshold ? Self.pllGainAggressive : Self.pllGainGentle
+            let corr = min(max(1.0 + Double(bl - Self.targetBufferFrames) * g, 0.80), 1.05)
+            let saturated = corr <= 0.801 || corr >= 1.049
+            let starving = bl < Self.criticalBufferThreshold
+            if starving || saturated {
+                wasUnhealthy = true
+                HKDiagnostics.log(
+                    "Video",
+                    "jitter buffer \(starving ? "starving" : "rate-limited"): " +
+                    "buf:\(bl)/\(Self.targetBufferFrames) " +
+                    "pll:\(String(format: "%.3f", corr)) " +
+                    "in:\(enqueueCount) out:\(renderCount)"
+                )
+            } else if wasUnhealthy {
+                wasUnhealthy = false
+                HKDiagnostics.log(
+                    "Video",
+                    "jitter buffer recovered: buf:\(bl)/\(Self.targetBufferFrames) " +
+                    "pll:\(String(format: "%.3f", corr))"
+                )
+            }
+            lastDiagTime = currentTime
+        }
+    }
 }
 
 extension MediaLink: AsyncRunner {
@@ -98,16 +170,13 @@ extension MediaLink: AsyncRunner {
             return
         }
         isRunning = true
-        duration = -0.3
+        duration = -headStart
         lastWallTime = 0
         displayLink.startRunning()
         Task {
             for await tick in displayLink.updateFrames {
                 // Yield to let pending enqueue() calls run
                 await Task.yield()
-                guard let storage else {
-                    continue
-                }
                 // Compute elapsed time from absolute wall time.
                 // With .bufferingNewest(1), ticks may be dropped; using
                 // absolute time ensures the delta accounts for ALL elapsed time.
@@ -119,60 +188,7 @@ extension MediaLink: AsyncRunner {
                     delta = wallTime - lastWallTime
                 }
                 lastWallTime = wallTime
-                let currentTime = getCurrentTime(delta)
-                var frameCount = 0
-                while !storage.isEmpty {
-                    guard let first = storage.head else {
-                        break
-                    }
-                    if first.presentationTimeStamp.seconds - presentationTimeStampOrigin.seconds <= currentTime {
-                        continutation?.yield(first)
-                        frameCount += 1
-                        renderCount += 1
-                        _ = storage.dequeue()
-                    } else {
-                        break
-                    }
-                }
-                // Jitter-buffer diagnostics.
-                //
-                // Report only when the buffer is actually in trouble, not
-                // every 2 seconds regardless. This used to emit a line per 2 s
-                // for the life of the session, which in a monitoring tool's
-                // log crowded out the connection and decode events an operator
-                // is looking for — and it was the only thing visible in
-                // release builds, where everything else was #if DEBUG.
-                //
-                // "In trouble" means the buffer sits below the critical
-                // threshold (about to underrun, aggressive correction) or the
-                // rate correction has saturated, i.e. the PLL can no longer
-                // keep up with clock drift. Recovery is reported once so the
-                // log shows the episode closing rather than trailing off.
-                if currentTime - lastDiagTime >= 2.0 {
-                    let bl = enqueueCount - renderCount
-                    let g = bl < Self.criticalBufferThreshold ? Self.pllGainAggressive : Self.pllGainGentle
-                    let corr = min(max(1.0 + Double(bl - Self.targetBufferFrames) * g, 0.80), 1.05)
-                    let saturated = corr <= 0.801 || corr >= 1.049
-                    let starving = bl < Self.criticalBufferThreshold
-                    if starving || saturated {
-                        wasUnhealthy = true
-                        HKDiagnostics.log(
-                            "Video",
-                            "jitter buffer \(starving ? "starving" : "rate-limited"): " +
-                            "buf:\(bl)/\(Self.targetBufferFrames) " +
-                            "pll:\(String(format: "%.3f", corr)) " +
-                            "in:\(enqueueCount) out:\(renderCount)"
-                        )
-                    } else if wasUnhealthy {
-                        wasUnhealthy = false
-                        HKDiagnostics.log(
-                            "Video",
-                            "jitter buffer recovered: buf:\(bl)/\(Self.targetBufferFrames) " +
-                            "pll:\(String(format: "%.3f", corr))"
-                        )
-                    }
-                    lastDiagTime = currentTime
-                }
+                advanceFrame(delta)
             }
         }
     }
@@ -190,6 +206,7 @@ extension MediaLink: AsyncRunner {
         lastDiagTime = 0
         lastWallTime = 0
         try? storage?.reset()
+        arrivals.removeAll(keepingCapacity: true)
         isRunning = false
     }
 }

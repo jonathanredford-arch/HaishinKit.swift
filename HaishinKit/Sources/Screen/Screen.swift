@@ -86,6 +86,10 @@ public final class Screen: ScreenObjectContainerConvertible {
             renderer.bounds = oldValue.bounds
             renderer.backgroundColor = oldValue.backgroundColor
             renderer.synchronizationClock = oldValue.synchronizationClock
+            // A new renderer has no cached images, including those in nested containers.
+            root.invalidateLayout()
+            let objects: [ScreenObject] = root.getScreenObjects()
+            objects.forEach { $0.invalidateLayout() }
         }
     }
     private(set) var targetTimestamp: TimeInterval = 0.0
@@ -113,7 +117,9 @@ public final class Screen: ScreenObjectContainerConvertible {
 
     /// Removes the specified screen object as a child of the current screen object container.
     public func removeChild(_ child: ScreenObject?) {
+        guard let child, child.parent === root else { return }
         root.removeChild(child)
+        (renderer as? ScreenRendererByGPU)?.removeImages(for: child)
     }
 
     /// Registers a video effect.
@@ -146,6 +152,7 @@ public final class Screen: ScreenObjectContainerConvertible {
         guard let pixelBuffer else {
             return nil
         }
+        dynamicRangeMode.attach(pixelBuffer)
         if outputFormat == nil {
             CMVideoFormatDescriptionCreateForImageBuffer(
                 allocator: kCFAllocatorDefault,

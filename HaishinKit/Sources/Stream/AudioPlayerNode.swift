@@ -4,23 +4,27 @@ import Foundation
 final actor AudioPlayerNode {
     static let bufferCounts: Int = 10
 
-    var currentTime: TimeInterval {
+    var currentTime: TimeInterval? {
         if playerNode.isPlaying {
             guard
                 let nodeTime = playerNode.lastRenderTime,
+                nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid,
                 let playerTime = playerNode.playerTime(forNodeTime: nodeTime) else {
-                return 0.0
+                return nil
             }
             return TimeInterval(playerTime.sampleTime) / playerTime.sampleRate
         }
-        return 0.0
+        return nil
     }
     private(set) var isPaused = false
     private(set) var isRunning = false
     private(set) var soundTransfrom = SoundTransform()
     private let playerNode: AVAudioPlayerNode
+    private var bufferTime: TimeInterval = 0
     private var audioTime = AudioTime()
     private var scheduledAudioBuffers: Int = 0
+    private var scheduledAudioDuration: TimeInterval = 0
+    private var playbackGeneration: UInt = 0
     private var isBuffering = true
     private weak var player: AudioPlayer?
     private var format: AVAudioFormat?
@@ -30,46 +34,68 @@ final actor AudioPlayerNode {
         self.playerNode = playerNode
     }
 
+    func setBufferTime(_ seconds: TimeInterval) {
+        bufferTime = seconds
+    }
+
     func setSoundTransfrom(_ soundTransfrom: SoundTransform) {
         soundTransfrom.apply(playerNode)
     }
 
     func enqueue(_ audioBuffer: AVAudioBuffer, when: AVAudioTime) async {
-        if format != audioBuffer.format {
-            // Only report a *change*. The first assignment is ordinary setup
-            // and `AudioPlayer.connect` already reports the negotiated
-            // formats; a mid-stream switch is real signal worth seeing.
-            let isChange = format != nil
-            format = audioBuffer.format
-            if isChange {
+        // A stream's queued stop/start can arrive out of order. Keep accepting new PCM;
+        // the generation checks below discard scheduling work from the previous playback.
+        let generation = playbackGeneration
+        // Connect before scheduling, so the first buffers aren't dropped while a
+        // detached connect is pending. Reconnect too if a queued stop
+        // disconnected the node after this format was applied.
+        let isConnected = await player?.isConnected(self) == true
+        if format != audioBuffer.format || !isConnected {
+            if format != nil, format != audioBuffer.format {
                 HKDiagnostics.log(
                     "Audio",
                     "stream audio format changed mid-session → "
                     + "\(Int(audioBuffer.format.sampleRate)) Hz "
                     + "\(audioBuffer.format.channelCount)ch (reconnecting node)")
             }
+            format = audioBuffer.format
             await player?.connect(self, format: format)
         }
-        guard let audioBuffer = audioBuffer as? AVAudioPCMBuffer, await player?.isConnected(self) == true else {
+        guard
+            let audioBuffer = audioBuffer as? AVAudioPCMBuffer,
+            await player?.isConnected(self) == true,
+            generation == playbackGeneration else {
             return
         }
+        if !audioTime.hasAnchor {
+            // Scheduled sample times belong to the player, not the engine's render clock.
+            audioTime.anchor(AVAudioTime(sampleTime: 0, atRate: audioBuffer.format.sampleRate))
+        }
+        let scheduledTime = audioTime.at
+        audioTime.advanced(Int64(audioBuffer.frameLength))
+        let bufferDuration = Double(audioBuffer.frameLength) / audioBuffer.format.sampleRate
         scheduledAudioBuffers += 1
-        if !isPaused && !playerNode.isPlaying && Self.bufferCounts <= scheduledAudioBuffers {
+        scheduledAudioDuration += bufferDuration
+        let ready = bufferTime > 0 ? scheduledAudioDuration >= bufferTime : Self.bufferCounts <= scheduledAudioBuffers
+        // play() raises an uncatchable exception if the engine isn't running.
+        if !isPaused && !playerNode.isPlaying && ready && playerNode.engine?.isRunning == true {
             playerNode.play()
         }
-        // Use synchronous scheduleBuffer — the async overload creates a Task that
-        // lives until the buffer finishes *playing*, accumulating thousands of
-        // concurrent Tasks over minutes that contend on this actor and starve
-        // the decode pipeline.
-        playerNode.scheduleBuffer(audioBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        // The async scheduleBuffer overload keeps a Task alive until the buffer
+        // finishes playing. Those pile up on this actor and starve decoding.
+        playerNode.scheduleBuffer(audioBuffer, at: scheduledTime, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { [weak self] in
-                await self?.onBufferPlayedBack()
+                await self?.didPlayBack(bufferDuration, generation: generation)
             }
         }
     }
 
-    private func onBufferPlayedBack() {
+    private func didPlayBack(_ bufferDuration: TimeInterval, generation: UInt) {
+        guard generation == playbackGeneration else {
+            return
+        }
         scheduledAudioBuffers -= 1
+        scheduledAudioDuration = max(0, scheduledAudioDuration - bufferDuration)
         if scheduledAudioBuffers == 0 {
             isBuffering = true
         }
@@ -88,6 +114,8 @@ extension AudioPlayerNode: AsyncRunner {
             return
         }
         scheduledAudioBuffers = 0
+        scheduledAudioDuration = 0
+        playbackGeneration &+= 1
         isRunning = true
     }
 
@@ -95,10 +123,12 @@ extension AudioPlayerNode: AsyncRunner {
         guard isRunning else {
             return
         }
-        if playerNode.isPlaying {
-            playerNode.stop()
-            playerNode.reset()
-        }
+        isRunning = false
+        playbackGeneration &+= 1
+        scheduledAudioBuffers = 0
+        scheduledAudioDuration = 0
+        playerNode.stop()
+        playerNode.reset()
         audioTime.reset()
         if format != nil {
             format = nil
@@ -107,7 +137,6 @@ extension AudioPlayerNode: AsyncRunner {
                 await player?.connect(self, format: nil)
             }
         }
-        isRunning = false
     }
 }
 

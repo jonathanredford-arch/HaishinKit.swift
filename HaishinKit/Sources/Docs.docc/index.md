@@ -1,6 +1,11 @@
 # ``HaishinKit``
 This is the main module.
 
+@Metadata {
+    @PageImage(purpose: icon, source: "haishinkit-app-icon.png", alt: "HaishinKit app icon")
+    @PageImage(purpose: card, source: "haishinkit-card.svg", alt: "HaishinKit app icon")
+}
+
 ## 🔍 Overview
 Provides camera and microphone mixing functionality required for live streaming.  
 It also offers common processing across each module.
@@ -9,6 +14,7 @@ It also offers common processing across each module.
 | Module | Description |
 |:-|:-|
 | HaishinKit | This module. |
+| LottieHaishinKit | Optional Lottie animation screen objects. |
 | RTMPHaishinKit | Provides the RTMP protocol stack. |
 | SRTHaishinKit | Provides the SRT protocol stack. |
 | RTCHaishinKit | Provides the WebRTC WHEP/WHIP protocol stack. Currently in alpha. |
@@ -88,3 +94,32 @@ try session.connect {
 }
 ```
 
+## Topics
+
+### Compatibility reports
+
+- <doc:streaming-compatibility>
+
+### Codec capabilities
+
+- <doc:av1-playback>
+- <doc:video-codec-registration>
+
+### Example applications
+
+- <doc:macOS-debug-app>
+- <doc:ios-screen-sharing>
+- <doc:ios-example-language>
+- <doc:codec-support>
+- <doc:visionos-studio>
+
+### Migration
+
+- <doc:migration-guide>
+
+
+### Scenes
+
+- <doc:scene-files>
+- <doc:test-signal>
+- <doc:web-view-screen-object>
