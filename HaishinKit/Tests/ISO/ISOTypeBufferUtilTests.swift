@@ -4,6 +4,16 @@ import Testing
 @testable import HaishinKit
 
 @Suite struct ISOTypeBufferUtilTests {
+    /// x264 and x265 use 4-byte start codes for parameter sets and 3-byte
+    /// ones for SEI and slices, within one access unit.
+    @Test func lengthPrefixedNALUnitsFromMixedStartCodes() {
+        let data = Data([0, 0, 0, 1, 10, 10, 0, 0, 1, 3, 3, 2, 0, 0, 0, 1, 5])
+        #expect(ISOTypeBufferUtil.toLengthPrefixedNALUnits(data)
+            == Data([0, 0, 0, 2, 10, 10, 0, 0, 0, 3, 3, 3, 2, 0, 0, 0, 1, 5]))
+        #expect(ISOTypeBufferUtil.toLengthPrefixedNALUnits(data.dropFirst(6)) == Data([0, 0, 0, 3, 3, 3, 2, 0, 0, 0, 1, 5]))
+        #expect(ISOTypeBufferUtil.toLengthPrefixedNALUnits(Data([1, 2])).isEmpty)
+    }
+
     @Test func toNALFileFormat_4() {
         var data = Data([0, 0, 0, 1, 10, 10, 0, 0, 0, 1, 3, 3, 2, 0, 0, 0, 1, 5, 5, 5])
         ISOTypeBufferUtil.toNALFileFormat(&data)

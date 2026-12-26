@@ -1,6 +1,24 @@
 import Foundation
 import VideoToolbox
 
+/// Reports frames VideoToolbox accepts but then fails to decode. Those only
+/// show up in the async callback, so they were a black picture with no error.
+private final class DecodeFailureLog: @unchecked Sendable {
+    static let shared = DecodeFailureLog()
+    private let lock = NSLock()
+    private var count = 0
+
+    func note(_ status: OSStatus) {
+        let count = lock.withLock {
+            self.count += 1
+            return self.count
+        }
+        if count == 1 || count % 100 == 0 {
+            HKDiagnostics.log("Error", "Video frame failed to decode (\(count) total), VideoToolbox status \(status)")
+        }
+    }
+}
+
 extension VTDecompressionSession: VTSessionConvertible {
     static let defaultDecodeFlags: VTDecodeFrameFlags = [
         ._EnableAsynchronousDecompression,
@@ -18,6 +36,7 @@ extension VTDecompressionSession: VTSessionConvertible {
             infoFlagsOut: &flagsOut,
             outputHandler: { status, _, imageBuffer, presentationTimeStamp, duration in
                 guard let imageBuffer else {
+                    if status != noErr { DecodeFailureLog.shared.note(status) }
                     return
                 }
                 var status = noErr

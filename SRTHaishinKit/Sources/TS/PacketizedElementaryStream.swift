@@ -329,7 +329,7 @@ struct PacketizedElementaryStream: PESPacketHeader {
         var sampleSizes: [Int] = []
         switch streamType {
         case .h264, .h265:
-            ISOTypeBufferUtil.toNALFileFormat(&data)
+            data = ISOTypeBufferUtil.toLengthPrefixedNALUnits(data)
             blockBuffer = data.makeBlockBuffer(advancedBy: 0)
             sampleSizes.append(blockBuffer?.dataLength ?? 0)
         case .adtsAac:
